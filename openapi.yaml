@@ -1,0 +1,1842 @@
+openapi: 3.0.3
+info:
+  title: Woliz Products API
+  version: 2.1.0
+  description: >
+    API for managing the Woliz product catalog. The catalog uses a temporal
+    model: a product keeps a stable identity, but its characteristics
+    (price, format, packaging, SKU) evolve over time via variants.
+    Products can belong to the global catalog (nanostoreId = null) or to a
+    specific nanostore (private product). Includes user registration,
+    login, and JWT-based authentication.
+
+    All success responses follow the project-wide envelope produced by
+    sendSuccess(): { message, data }. Consumers must always read the
+    payload from the `data` property. The refresh token is never returned
+    in the response body — it is set as an httpOnly cookie on /login.
+
+servers:
+  - url: http://localhost:3000/api
+
+security:
+  - bearerAuth: []
+
+paths:
+  /products:
+    get:
+      summary: List all products
+      operationId: listProducts
+      security: []
+      parameters:
+        - name: nanostoreId
+          in: query
+          description: >
+            Filter by nanostore. Omit or leave empty to list the global
+            catalog (products with nanostoreId = null).
+          required: false
+          schema:
+            type: integer
+        - name: locale
+          in: query
+          description: Locale used to resolve product translations in the response
+          required: false
+          schema:
+            $ref: '#/components/schemas/Locale'
+      responses:
+        '200':
+          description: A list of products
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductListResponse'
+
+    post:
+      summary: Create a new product
+      description: >
+        Creates a product along with its required translations (at least
+        one in ar-ma) and its first variant. Writes a sku_history entry
+        with changeType = creation.
+      operationId: createProduct
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewProduct'
+      responses:
+        '201':
+          description: Product created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductResponse'
+        '400':
+          description: Invalid input (e.g. missing ar-ma translation)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid token
+        '409':
+          description: SKU or barcode conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /products/bulk:
+    post:
+      summary: Push multiple products at once
+      operationId: createProductsBulk
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              minItems: 1
+              maxItems: 500
+              items:
+                $ref: '#/components/schemas/NewProduct'
+      responses:
+        '201':
+          description: Products created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductListResponse'
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid token
+
+  /products/{id}:
+    get:
+      summary: Get a product by id
+      operationId: getProduct
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            example: 1000
+        - name: locale
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Locale'
+      responses:
+        '200':
+          description: Product found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductResponse'
+        '404':
+          description: Product not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    patch:
+      summary: Update an existing product's stable fields
+      description: >
+        Updates fields on the products table itself (brand, category,
+        image, status...). To change price, size or packaging, use the
+        variants endpoint instead, since those changes create a new
+        variant rather than overwriting the existing one.
+      operationId: updateProduct
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            example: 1000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProduct'
+      responses:
+        '200':
+          description: Product updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductResponse'
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid token
+        '404':
+          description: Product not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /products/{id}/translations:
+    get:
+      summary: List translations for a product
+      operationId: listProductTranslations
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: List of translations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductTranslationListResponse'
+        '404':
+          description: Product not found
+
+    put:
+      summary: Create or update a translation for a locale
+      description: Upserts on the (productId, locale) unique pair.
+      operationId: upsertProductTranslation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewProductTranslation'
+      responses:
+        '200':
+          description: Translation upserted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductTranslationResponse'
+        '400':
+          description: Invalid input
+        '401':
+          description: Missing or invalid token
+        '404':
+          description: Product not found
+
+  /products/{id}/variants:
+    get:
+      summary: List all variants of a product (history included)
+      operationId: listProductVariants
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: activeOnly
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+          description: If true, return only the variant currently valid
+      responses:
+        '200':
+          description: List of variants
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductVariantListResponse'
+        '404':
+          description: Product not found
+
+    post:
+      summary: Create a new variant (price, size or packaging change)
+      description: >
+        Creates a new variant for the product. If a variant with the same
+        price/size/packaging combination already exists, it is reactivated
+        instead of duplicated. Otherwise, the currently active variant is
+        expired (status = expired, validUntil = now) and a new one is
+        created. Writes a sku_history entry accordingly.
+      operationId: createProductVariant
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewProductVariant'
+      responses:
+        '201':
+          description: Variant created or reactivated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductVariantResponse'
+        '400':
+          description: Invalid input
+        '401':
+          description: Missing or invalid token
+        '404':
+          description: Product not found
+
+  /variants/{variantId}/translations:
+    get:
+      summary: List translations for a variant
+      operationId: listVariantTranslations
+      security: []
+      parameters:
+        - name: variantId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: List of translations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductVariantTranslationListResponse'
+        '404':
+          description: Variant not found
+
+    put:
+      summary: Create or update a translation for a variant locale
+      operationId: upsertVariantTranslation
+      parameters:
+        - name: variantId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewProductVariantTranslation'
+      responses:
+        '200':
+          description: Translation upserted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductVariantTranslationResponse'
+        '400':
+          description: Invalid input
+        '401':
+          description: Missing or invalid token
+        '404':
+          description: Variant not found
+
+  /products/{id}/history:
+    get:
+      summary: Get the sku_history trail for a product (and its variants)
+      operationId: getProductHistory
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: List of history entries, most recent first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkuHistoryListResponse'
+        '404':
+          description: Product not found
+
+  # ---- Partenaires / Villes / Zones ----
+
+  /partenaires:
+    get:
+      summary: List all partners
+      operationId: listPartenaires
+      security: []
+      responses:
+        '200':
+          description: A list of partners
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartenaireListResponse'
+
+    post:
+      summary: Create a new partner
+      operationId: createPartenaire
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewPartenaire'
+      responses:
+        '201':
+          description: Partner created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartenaireResponse'
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid token
+
+  /partenaires/{partenaireId}/villes:
+    get:
+      summary: List cities for a partner
+      operationId: listVilles
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: A list of cities
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VilleListResponse'
+        '404':
+          description: Partner not found
+
+    post:
+      summary: Add a city to a partner
+      operationId: createVille
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewVille'
+      responses:
+        '201':
+          description: City created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VilleResponse'
+        '400':
+          description: Invalid input
+        '401':
+          description: Missing or invalid token
+        '404':
+          description: Partner not found
+
+  /partenaires/{partenaireId}/villes/{villeId}/zones:
+    get:
+      summary: List zones for a city
+      operationId: listZones
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: A list of zones
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneListResponse'
+        '404':
+          description: Partner or city not found
+
+    post:
+      summary: Add a zone to a city
+      operationId: createZone
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewZone'
+      responses:
+        '201':
+          description: Zone created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneResponse'
+        '400':
+          description: Invalid input
+        '401':
+          description: Missing or invalid token
+        '404':
+          description: Partner or city not found
+
+  /partenaires/{partenaireId}/villes/{villeId}/zones/{zoneId}/product:
+    get:
+      summary: List products available in a given zone
+      description: >
+        Matches the fourniseur/ville/zone routing used by partner
+        integrations: returns every product currently assigned to this
+        zone, which also belongs to the given city and partner.
+      operationId: listProductsByZone
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: zoneId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: locale
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Locale'
+      responses:
+        '200':
+          description: A list of products for this zone
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductListResponse'
+        '404':
+          description: Partner, city or zone not found
+
+  /partenaires/{partenaireId}/villes/{villeId}/zones/{zoneId}/toggle:
+    patch:
+      summary: Toggle a zone's active status
+      operationId: toggleZone
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: zoneId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Zone toggled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneResponse'
+        '404':
+          description: Zone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /partenaires/{partenaireId}/villes/{villeId}:
+    get:
+      summary: Get a city by id
+      operationId: getVille
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: City found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VilleResponse'
+        '404':
+          description: Partner or city not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    put:
+      summary: Update a city
+      operationId: updateVille
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewVille'
+      responses:
+        '200':
+          description: City updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VilleResponse'
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Partner or city not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    delete:
+      summary: Delete a city
+      operationId: deleteVille
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '204':
+          description: City deleted
+        '404':
+          description: Partner or city not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >
+            Conflict — the city still has active zones and cannot be
+            deleted (SequelizeForeignKeyConstraintError).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /partenaires/{partenaireId}/villes/{villeId}/toggle:
+    patch:
+      summary: Toggle a city's active status
+      operationId: toggleVille
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: City toggled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VilleResponse'
+        '404':
+          description: Partner or city not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /partenaires/{partenaireId}:
+    get:
+      summary: Get a partner by id
+      operationId: getPartenaire
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Partner found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartenaireResponse'
+        '404':
+          description: Partner not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    put:
+      summary: Update a partner
+      operationId: updatePartenaire
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewPartenaire'
+      responses:
+        '200':
+          description: Partner updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartenaireResponse'
+        '404':
+          description: Partner not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    delete:
+      summary: Delete a partner
+      operationId: deletePartenaire
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '204':
+          description: Partner deleted
+        '404':
+          description: Partner not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >
+            Conflict — the partner still has active cities and cannot be
+            deleted (SequelizeForeignKeyConstraintError).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /partenaires/{partenaireId}/toggle:
+    patch:
+      summary: Toggle a partner's active status
+      operationId: togglePartenaire
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Partner toggled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartenaireResponse'
+        '404':
+          description: Partner not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /ping:
+    get:
+      summary: Health check
+      operationId: ping
+      security: []
+      responses:
+        '200':
+          description: Pong
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: "pong"
+
+  /register:
+    post:
+      summary: Register a new user
+      operationId: register
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewUser'
+      responses:
+        '201':
+          description: User created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisterResponse'
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Email already registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /login:
+    post:
+      summary: Log in a user
+      description: >
+        On success, sets the refresh token as an httpOnly cookie
+        (name: refreshToken, path: /api). The refresh token is never
+        included in the JSON response body.
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Login successful
+          headers:
+            Set-Cookie:
+              description: httpOnly refresh token cookie
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '401':
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /partenaires/{partenaireId}/villes/{villeId}/zones/{zoneId}:
+    get:
+      summary: Get a zone by id
+      operationId: getZone
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: zoneId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Zone found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneResponse'
+        '404':
+          description: Partner, city or zone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    put:
+      summary: Update a zone
+      operationId: updateZone
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: zoneId
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewZone'
+      responses:
+        '200':
+          description: Zone updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneResponse'
+        '400':
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Partner, city or zone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    delete:
+      summary: Delete a zone
+      operationId: deleteZone
+      security: []
+      parameters:
+        - name: partenaireId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: villeId
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: zoneId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '204':
+          description: Zone deleted
+        '404':
+          description: Partner, city or zone not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >
+            Conflict — the zone still has assigned products and cannot be
+            deleted (SequelizeForeignKeyConstraintError).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    Locale:
+      type: string
+      enum: [en, fr, ar, ar-ma]
+
+    CreatedByType:
+      type: string
+      enum: [admin, user_brand]
+
+    VariantStatus:
+      type: string
+      enum: [active, scheduled, expired, archived]
+
+    ChangeType:
+      type: string
+      enum:
+        - creation
+        - price_change
+        - size_change
+        - packaging_change
+        - reactivation
+        - expiration
+        - bulk_import
+        - manual_update
+        - scheduled_activation
+
+    ChangeSource:
+      type: string
+      enum: [manual, bulk_import, scheduled_job, api, brand_portal]
+
+    # ---- Response envelope ----
+    # All success responses go through sendSuccess(reply, data, message,
+    # statusCode), which produces { message, data }. The frontend always
+    # reads response.data.data (per onboarding guide §3.4).
+
+    NewProduct:
+      type: object
+      additionalProperties: false
+      required:
+        - sku
+        - categoryId
+        - price
+        - translations
+        - initialVariant
+      properties:
+        sku:
+          type: string
+          maxLength: 50
+          example: "WOL-1000"
+        barcode:
+          type: string
+          nullable: true
+          example: "6111234567890"
+        unit:
+          type: integer
+          nullable: true
+          description: Units per pack, e.g. 6 for a pack of 6
+          example: 6
+        price:
+          type: number
+          format: float
+          example: 19.99
+        brandId:
+          type: integer
+          nullable: true
+          description: Nullable since June 2026 for products without a brand
+        categoryId:
+          type: integer
+          description: Required
+        type:
+          type: string
+          nullable: true
+        image:
+          type: string
+          nullable: true
+          description: Legacy R2 path field
+        imageMediaId:
+          type: integer
+          nullable: true
+        images:
+          type: array
+          items:
+            type: string
+          nullable: true
+        stock:
+          type: integer
+          default: 0
+        minStock:
+          type: integer
+          default: 0
+        status:
+          type: boolean
+          default: true
+        nanostoreId:
+          type: integer
+          nullable: true
+          description: >
+            Null = global catalog product managed by Woliz, visible to all
+            nanostores. Set = private product owned by one nanostore.
+        zoneId:
+          type: integer
+          nullable: true
+          description: >
+            Zone the product is sold in. Determines the product's city and
+            partner via the zone's own ville/partenaire relations.
+        translations:
+          type: array
+          minItems: 1
+          description: At least one translation in ar-ma is required.
+          items:
+            $ref: '#/components/schemas/NewProductTranslation'
+        initialVariant:
+          $ref: '#/components/schemas/NewProductVariant'
+
+    UpdateProduct:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: >
+        Only stable product fields can be updated here. Price, size and
+        packaging changes must go through /products/{id}/variants.
+      properties:
+        brandId:
+          type: integer
+          nullable: true
+        categoryId:
+          type: integer
+        type:
+          type: string
+          nullable: true
+        image:
+          type: string
+          nullable: true
+        imageMediaId:
+          type: integer
+          nullable: true
+        images:
+          type: array
+          items:
+            type: string
+          nullable: true
+        minStock:
+          type: integer
+        status:
+          type: boolean
+        zoneId:
+          type: integer
+          nullable: true
+
+    Product:
+      type: object
+      properties:
+        id:
+          type: integer
+          example: 1000
+        sku:
+          type: string
+          example: "WOL-1000"
+        barcode:
+          type: string
+          nullable: true
+          example: "6111234567890"
+        unit:
+          type: integer
+          nullable: true
+        price:
+          type: number
+          format: float
+        unitPrice:
+          type: number
+          format: float
+          nullable: true
+        brandId:
+          type: integer
+          nullable: true
+        categoryId:
+          type: integer
+        type:
+          type: string
+          nullable: true
+        image:
+          type: string
+          nullable: true
+        imageMediaId:
+          type: integer
+          nullable: true
+        images:
+          type: array
+          items:
+            type: string
+          nullable: true
+        stock:
+          type: integer
+        minStock:
+          type: integer
+        status:
+          type: boolean
+        createdBy:
+          type: integer
+          nullable: true
+        createdByType:
+          $ref: '#/components/schemas/CreatedByType'
+        nanostoreId:
+          type: integer
+          nullable: true
+        zoneId:
+          type: integer
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        translations:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductTranslation'
+        activeVariant:
+          $ref: '#/components/schemas/ProductVariant'
+        creator:
+          $ref: '#/components/schemas/User'
+        zone:
+          $ref: '#/components/schemas/Zone'
+
+    ProductResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: "Produit récupéré"
+        data:
+          type: object
+          properties:
+            product:
+              $ref: '#/components/schemas/Product'
+
+    ProductListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: "Liste des produits"
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+
+    # ---- Product translations ----
+
+    NewProductTranslation:
+      type: object
+      additionalProperties: false
+      required:
+        - locale
+        - name
+      properties:
+        locale:
+          $ref: '#/components/schemas/Locale'
+        name:
+          type: string
+          maxLength: 255
+          example: "Souris sans fil"
+        description:
+          type: string
+          nullable: true
+        size:
+          type: string
+          nullable: true
+          example: "500ml"
+        packaging:
+          type: string
+          nullable: true
+          example: "pack de 6"
+
+    ProductTranslation:
+      allOf:
+        - $ref: '#/components/schemas/NewProductTranslation'
+        - type: object
+          properties:
+            id:
+              type: integer
+            productId:
+              type: integer
+
+    ProductTranslationResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          $ref: '#/components/schemas/ProductTranslation'
+
+    ProductTranslationListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductTranslation'
+
+    # ---- Product variants ----
+
+    NewProductVariant:
+      type: object
+      additionalProperties: false
+      required:
+        - sku
+        - price
+        - validFrom
+      properties:
+        sku:
+          type: string
+          maxLength: 100
+          example: "WOL-1000-V1"
+        price:
+          type: number
+          format: float
+          example: 19.99
+        costPrice:
+          type: number
+          format: float
+          nullable: true
+        size:
+          type: string
+          nullable: true
+          example: "500ml"
+        packaging:
+          type: string
+          nullable: true
+          example: "bouteille"
+        stock:
+          type: integer
+          default: 0
+        minStock:
+          type: integer
+          nullable: true
+        maxStock:
+          type: integer
+          nullable: true
+        validFrom:
+          type: string
+          format: date
+        validUntil:
+          type: string
+          format: date
+          nullable: true
+          description: Null means unlimited
+        metadata:
+          type: object
+          additionalProperties: true
+          nullable: true
+        translations:
+          type: array
+          items:
+            $ref: '#/components/schemas/NewProductVariantTranslation'
+
+    ProductVariant:
+      allOf:
+        - $ref: '#/components/schemas/NewProductVariant'
+        - type: object
+          properties:
+            id:
+              type: integer
+              example: 5000
+            productId:
+              type: integer
+            isActive:
+              type: boolean
+            status:
+              $ref: '#/components/schemas/VariantStatus'
+            createdBy:
+              type: integer
+              nullable: true
+            updatedBy:
+              type: integer
+              nullable: true
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
+
+    ProductVariantResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: object
+          properties:
+            variant:
+              $ref: '#/components/schemas/ProductVariant'
+
+    ProductVariantListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductVariant'
+
+    # ---- Product variant translations ----
+
+    NewProductVariantTranslation:
+      type: object
+      additionalProperties: false
+      required:
+        - locale
+        - name
+      properties:
+        locale:
+          $ref: '#/components/schemas/Locale'
+        name:
+          type: string
+          maxLength: 255
+        description:
+          type: string
+          nullable: true
+        packagingLabel:
+          type: string
+          nullable: true
+
+    ProductVariantTranslation:
+      allOf:
+        - $ref: '#/components/schemas/NewProductVariantTranslation'
+        - type: object
+          properties:
+            id:
+              type: integer
+            variantId:
+              type: integer
+
+    ProductVariantTranslationResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          $ref: '#/components/schemas/ProductVariantTranslation'
+
+    ProductVariantTranslationListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductVariantTranslation'
+
+    # ---- SKU history ----
+
+    SkuHistoryEntry:
+      type: object
+      properties:
+        id:
+          type: integer
+        productId:
+          type: integer
+          nullable: true
+        variantId:
+          type: integer
+          nullable: true
+        sku:
+          type: string
+        changeType:
+          $ref: '#/components/schemas/ChangeType'
+        changeData:
+          type: object
+          additionalProperties: true
+          nullable: true
+        changedBy:
+          type: integer
+          nullable: true
+        changeSource:
+          $ref: '#/components/schemas/ChangeSource'
+        changedAt:
+          type: string
+          format: date-time
+
+    SkuHistoryListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkuHistoryEntry'
+
+    # ---- Partenaires / Villes / Zones ----
+
+    NewPartenaire:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          example: "Woliz Distribution"
+        contact:
+          type: string
+          nullable: true
+          example: "Ahmed Benali"
+        email:
+          type: string
+          format: email
+          nullable: true
+          example: "contact@woliz-distrib.ma"
+        phone:
+          type: string
+          nullable: true
+          example: "+212600000000"
+        status:
+          type: string
+          enum: [actif, inactif]
+          default: "actif"
+
+    Partenaire:
+      allOf:
+        - $ref: '#/components/schemas/NewPartenaire'
+        - type: object
+          properties:
+            id:
+              type: integer
+              example: 1
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
+            villes:
+              type: array
+              items:
+                $ref: '#/components/schemas/Ville'
+
+    PartenaireResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: object
+          properties:
+            partenaire:
+              $ref: '#/components/schemas/Partenaire'
+
+    PartenaireListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Partenaire'
+
+    NewVille:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          example: "Rabat"
+        status:
+          type: string
+          enum: [actif, inactif]
+          default: "actif"
+
+    Ville:
+      allOf:
+        - $ref: '#/components/schemas/NewVille'
+        - type: object
+          properties:
+            id:
+              type: integer
+              example: 1
+            partenaireId:
+              type: integer
+              example: 1
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
+            zones:
+              type: array
+              items:
+                $ref: '#/components/schemas/Zone'
+
+    VilleResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: object
+          properties:
+            ville:
+              $ref: '#/components/schemas/Ville'
+
+    VilleListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Ville'
+
+    NewZone:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          example: "Agdal"
+        endpoint:
+          type: string
+          nullable: true
+          description: >
+            Route/URL used to reach this zone's product feed, e.g.
+            api/:fourniseur/:ville/:zone/product
+          example: "api/woliz-distrib/rabat/agdal/product"
+        status:
+          type: string
+          enum: [actif, inactif]
+          default: "actif"
+
+    Zone:
+      allOf:
+        - $ref: '#/components/schemas/NewZone'
+        - type: object
+          properties:
+            id:
+              type: integer
+              example: 1
+            villeId:
+              type: integer
+              example: 1
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
+
+    ZoneResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: object
+          properties:
+            zone:
+              $ref: '#/components/schemas/Zone'
+
+    ZoneListResponse:
+      type: object
+      properties:
+        message:
+          type: string
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Zone'
+
+    # ---- Users / auth ----
+
+    NewUser:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+      properties:
+        name:
+          type: string
+          example: "Jane Doe"
+        email:
+          type: string
+          format: email
+          example: "jane@example.com"
+        password:
+          type: string
+          format: password
+          minLength: 8
+          maxLength: 128
+          example: "Str0ngPassw0rd!"
+
+    User:
+      type: object
+      description: >
+        Public-facing user representation. Never includes the password
+        hash — controllers must strip it before responding (e.g. via
+        instance.toJSON() and destructuring out `password`).
+      properties:
+        id:
+          type: integer
+          example: 1
+        name:
+          type: string
+          nullable: true
+          example: "Jane Doe"
+        email:
+          type: string
+          format: email
+          example: "jane@example.com"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    RegisterResponse:
+      type: object
+      properties:
+        message:
+          type: string
+          example: "Compte créé avec succès"
+        data:
+          type: object
+          properties:
+            user:
+              $ref: '#/components/schemas/User'
+
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          example: "jane@example.com"
+        password:
+          type: string
+          format: password
+          example: "Str0ngPassw0rd!"
+
+    LoginResponse:
+      type: object
+      description: >
+        The refresh token is deliberately not included here — it is set
+        as an httpOnly, sameSite=lax cookie (name: refreshToken,
+        path: /api) on the response, per the project's auth architecture.
+      properties:
+        message:
+          type: string
+          example: "Connexion réussie"
+        data:
+          type: object
+          properties:
+            accessToken:
+              type: string
+              description: JWT access token (short-lived)
+              example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+            user:
+              $ref: '#/components/schemas/User'
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: "email ou mot de passe incorrect"
+        code:
+          type: string
+          nullable: true
+          description: Machine-readable error code from createAppError()
+          example: "INVALID_CREDENTIALS"
